@@ -23,13 +23,18 @@
 #define RECV_TIMEOUT_S 5
 
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_child_exited = 0;
+
+static void on_sigchld(int sig) {
+    (void)sig;
+    g_child_exited = 1;
+}
 static char g_root[PATH_MAX];
 
 static void on_signal(int sig) {
     (void)sig;
     g_running = 0;
 }
-
 
 static const char *mime_type(const char *path) {
     const char *dot = strrchr(path, '.');
@@ -244,9 +249,16 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGPIPE, SIG_IGN);
-    struct sigaction sa = { .sa_handler = on_signal };
+
+    struct sigaction sa = {0};
+    sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+
+    struct sigaction sa_chld = {0};
+    sa_chld.sa_handler = on_sigchld;
+    sa_chld.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa_chld, NULL);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
@@ -269,6 +281,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Serving %s on http://0.0.0.0:%d\n", g_root, port);
 
     while (g_running) {
+        if (g_child_exited) {
+            g_child_exited = 0;
+            while (waitpid(-1, NULL, WNOHANG) > 0) {
+            }
+        }
         struct sockaddr_in cli;
         socklen_t clilen = sizeof(cli);
         int cfd = accept(sfd, (struct sockaddr *)&cli, &clilen);
@@ -285,7 +302,6 @@ int main(int argc, char **argv) {
             _exit(0);
         } else if (pid > 0) {
             close(cfd);
-            waitpid(-1, NULL, WNOHANG);
         } else {
             perror("fork");
             close(cfd);
