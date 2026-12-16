@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +15,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <limits.h>
+#define MAX_HEADER_SIZE 16384
+#define MAX_PATH_LEN    4096
 
 #define REQ_BUF_SIZE   8192
 #define MAX_PATH_LEN   4096
@@ -101,11 +102,30 @@ static int url_decode(char *s) {
 static void handle_client(int cfd) {
     struct timeval tv = { .tv_sec = RECV_TIMEOUT_S, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
     char buf[REQ_BUF_SIZE];
-    ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) return;
-    buf[n] = '\0';
+    size_t total = 0;
+    int headers_done = 0;
+    while (total < MAX_HEADER_SIZE && !headers_done) {
+        ssize_t n = recv(cfd, buf + total, sizeof(buf) - 1 - total, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+        buf[total] = '\0';
+        if (strstr(buf, "\r\n\r\n") != NULL) {
+            headers_done = 1;
+        }
+    }
+
+    if (total == 0) return;
+
+    if (!headers_done) {
+        send_error(cfd, 413, "Payload too large",
+                   "Request headers too large");
+        return;
+    }
 
     char *line_end = strstr(buf, "\r\n");
     if (!line_end) { send_error(cfd, 400, "Bad Request", "Malformed request"); return; }
@@ -134,7 +154,7 @@ static void handle_client(int cfd) {
         send_error(cfd, 403, "Forbidden", "Path traversal denied");
         return;
     }
-    char full[MAX_PATH_LEN];
+    char full[MAX_PATH_LEN+16];
     if (strcmp(target, "/") == 0) {
         snprintf(full, sizeof(full), "%s/index.html", g_root);
     } else {
